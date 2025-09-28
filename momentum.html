@@ -1,0 +1,357 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AR Markerless - Kekekalan Momentum</title>
+  <style>
+    html,body{height:100%;margin:0;overflow:hidden;font-family:Arial,Helvetica,sans-serif}
+    #ui{position:fixed;left:10px;top:10px;z-index:10;background:rgba(255,255,255,0.95);padding:10px;border-radius:8px;backdrop-filter:blur(4px);max-width:320px}
+    label{display:block;margin-top:6px;font-size:14px}
+    input[type=range]{width:220px}
+    button{margin-top:8px;padding:6px 10px;border-radius:6px;border:1px solid #666;background:#f2f2f2}
+    #hint{position:fixed;left:10px;bottom:10px;background:rgba(0,0,0,0.6);color:#fff;padding:8px;border-radius:8px;font-size:13px}
+  </style>
+
+  <!--
+    FIX FOR "Failed to resolve module specifier 'three'"
+    ---------------------------------------------------
+    Many of the three.js example modules (OrbitControls, ARButton, etc.) use the bare specifier
+    "three" which browsers don't resolve by default. We provide an import map so that any
+    import 'three' resolves to the full CDN URL below. This keeps example modules working
+    when loaded directly in the browser as ES modules.
+  -->
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.156.0/build/three.module.js"
+    }
+  }
+  </script>
+</head>
+<body>
+  <div id="ui">
+    <strong>AR: Kekekalan Momentum</strong>
+    <label> Massa A: <span id="m1v">1.0</span> kg
+      <input id="m1" type="range" min="0.2" max="5" step="0.1" value="1">
+    </label>
+    <label> Massa B: <span id="m2v">1.0</span> kg
+      <input id="m2" type="range" min="0.2" max="5" step="0.1" value="1">
+    </label>
+    <label> Kecepatan awal A (m/s): <span id="v1v">0.6</span>
+      <input id="v1" type="range" min="-2" max="2" step="0.05" value="0.6">
+    </label>
+    <label> Kecepatan awal B (m/s): <span id="v2v">-0.4</span>
+      <input id="v2" type="range" min="-2" max="2" step="0.05" value="-0.4">
+    </label>
+    <label> Koefisien restitusi (e): <span id="ev">1.0</span>
+      <input id="e" type="range" min="0" max="1" step="0.01" value="1">
+    </label>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+      <button id="placeBtn">Tempatkan AR (Tap/Click)</button>
+      <button id="resetBtn">Reset</button>
+      <button id="playBtn">Start</button>
+    </div>
+  </div>
+  <div id="hint">Klik <strong>Tempatkan AR</strong>, lalu arahkan kamera ke lantai datar. Jika di desktop: klik layar untuk menempatkan.</div>
+
+  <script type="module">
+    // Now that we have an import map mapping "three" to the CDN module, import using bare specifier.
+    import * as THREE from 'three';
+    import { ARButton } from 'https://cdn.jsdelivr.net/npm/three@0.156.0/examples/jsm/webxr/ARButton.js';
+    import { OrbitControls } from 'https://cdn.jsdelivr.net/npm/three@0.156.0/examples/jsm/controls/OrbitControls.js';
+
+    let camera, scene, renderer, controller;
+    let hitTestSource = null, xrRefSpace = null;
+    let placed = false;
+    let anchorGroup;
+
+    // Physics state (1D along x-axis inside AR anchor)
+    const state = {
+      m1: 1, m2: 1,
+      v1: 0.6, v2: -0.4,
+      e: 1.0,
+      running: false
+    };
+
+    init();
+
+    function init(){
+      const container = document.createElement('div');
+      document.body.appendChild(container);
+
+      scene = new THREE.Scene();
+      camera = new THREE.PerspectiveCamera(70, window.innerWidth/window.innerHeight, 0.01, 20);
+
+      renderer = new THREE.WebGLRenderer({antialias:true,alpha:true});
+      renderer.setPixelRatio(window.devicePixelRatio || 1);
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      renderer.xr.enabled = true;
+      container.appendChild(renderer.domElement);
+
+      // Light
+      const light = new THREE.HemisphereLight(0xffffff,0xbbbbff,1);
+      scene.add(light);
+
+      // temporary helper for desktop
+      const controls = new OrbitControls(camera, renderer.domElement);
+      controls.target.set(0,0, -1);
+      controls.update();
+
+      // UI bindings
+      bindUI();
+
+      // AR button (requires WebXR support on device). If unsupported, ARButton will show a message.
+      try{
+        document.body.appendChild(ARButton.createButton(renderer, { requiredFeatures: ['hit-test'] }));
+      }catch(err){
+        console.warn('ARButton failed to create (WebXR maybe unsupported):', err);
+        // provide a fallback button for desktop testing
+        const fallback = document.createElement('button');
+        fallback.textContent = 'Enter VR/AR (fallback)';
+        fallback.style.position='fixed'; fallback.style.top='10px'; fallback.style.right='10px';
+        fallback.onclick = ()=>{ alert('WebXR not available in this environment. Desktop fallback is used.'); };
+        document.body.appendChild(fallback);
+      }
+
+      // controller for input
+      controller = renderer.xr.getController(0);
+      controller.addEventListener('select', onSelect);
+      scene.add(controller);
+
+      window.addEventListener('resize', onWindowResize);
+
+      renderer.setAnimationLoop(render);
+    }
+
+    function bindUI(){
+      const m1 = document.getElementById('m1'), m2 = document.getElementById('m2');
+      const v1 = document.getElementById('v1'), v2 = document.getElementById('v2'), e = document.getElementById('e');
+      const m1v = document.getElementById('m1v'), m2v = document.getElementById('m2v');
+      const v1v = document.getElementById('v1v'), v2v = document.getElementById('v2v'), ev = document.getElementById('ev');
+
+      m1.addEventListener('input', ()=>{ state.m1 = parseFloat(m1.value); m1v.textContent = state.m1.toFixed(1); });
+      m2.addEventListener('input', ()=>{ state.m2 = parseFloat(m2.value); m2v.textContent = state.m2.toFixed(1); });
+      v1.addEventListener('input', ()=>{ state.v1 = parseFloat(v1.value); v1v.textContent = state.v1.toFixed(2); });
+      v2.addEventListener('input', ()=>{ state.v2 = parseFloat(v2.value); v2v.textContent = state.v2.toFixed(2); });
+      e.addEventListener('input', ()=>{ state.e = parseFloat(e.value); ev.textContent = state.e.toFixed(2); });
+
+      document.getElementById('placeBtn').addEventListener('click', ()=>{ requestPlacement(); });
+      document.getElementById('resetBtn').addEventListener('click', resetSim);
+      document.getElementById('playBtn').addEventListener('click', ()=>{ state.running = !state.running; document.getElementById('playBtn').textContent = state.running? 'Pause':'Start'; });
+    }
+
+    // When user taps/clicks to place the scene
+    function requestPlacement(){
+      if(renderer.xr && renderer.xr.isPresenting){
+        // placement handled by AR session select
+        document.getElementById('hint').textContent = 'Arahkan kamera ke permukaan datar lalu ketuk layar untuk menempatkan.';
+      } else {
+        // desktop: place in front of camera
+        placeAtDefault();
+      }
+    }
+
+    function onSelect(){
+      if(!placed){
+        // get hit test if available
+        const session = renderer.xr.getSession && renderer.xr.getSession();
+        if(!session) return;
+
+        session.requestReferenceSpace('viewer').then((refSpace)=>{
+          session.requestHitTestSource({space: refSpace}).then((source)=>{
+            hitTestSource = source;
+            xrRefSpace = renderer.xr.getReferenceSpace();
+            // next frames will pick a hit and place
+            document.getElementById('hint').textContent = 'Geser kamera sedikit supaya hit test mendeteksi permukaan.';
+          }).catch(err=>{ console.warn('requestHitTestSource failed:', err); });
+        }).catch(err=>{ console.warn('requestReferenceSpace failed:', err); });
+      }
+    }
+
+    function placeAtDefault(){
+      const anchorPosition = new THREE.Vector3(0, -0.2, -1.2);
+      createAnchorGroup(anchorPosition);
+      placed = true;
+      document.getElementById('hint').textContent = 'AR ditempatkan (desktop). Tekan Start untuk menjalankan simulasi.';
+    }
+
+    function createAnchorGroup(position){
+      if(anchorGroup) scene.remove(anchorGroup);
+      anchorGroup = new THREE.Group();
+      anchorGroup.position.copy(position);
+      scene.add(anchorGroup);
+
+      // ground plane visual
+      const groundGeo = new THREE.PlaneGeometry(1.6, 0.6);
+      const groundMat = new THREE.MeshBasicMaterial({color:0x888888,opacity:0.4,transparent:true,side:THREE.DoubleSide});
+      const ground = new THREE.Mesh(groundGeo, groundMat);
+      ground.rotation.x = -Math.PI/2;
+      ground.position.y = -0.01;
+      anchorGroup.add(ground);
+
+      // create two spheres representing objects
+      const sphereGeo = new THREE.SphereGeometry(0.06, 32, 32);
+      const matA = new THREE.MeshStandardMaterial({color:0x2b8cff});
+      const matB = new THREE.MeshStandardMaterial({color:0xff6b6b});
+
+      const A = new THREE.Mesh(sphereGeo, matA);
+      const B = new THREE.Mesh(sphereGeo, matB);
+
+      A.name = 'A'; B.name = 'B';
+
+      // place them spaced along x
+      A.position.set(-0.25, 0.06, 0);
+      B.position.set(0.25, 0.06, 0);
+
+      // arrows for force visualization
+      const arrowA = createArrow(); arrowA.visible = false; A.add(arrowA);
+      const arrowB = createArrow(); arrowB.visible = false; B.add(arrowB);
+
+      // store physics data
+      A.userData = { mass: state.m1, vel: state.v1 };
+      B.userData = { mass: state.m2, vel: state.v2 };
+
+      anchorGroup.add(A); anchorGroup.add(B);
+    }
+
+    function createArrow(){
+      const g = new THREE.ConeGeometry(0.02, 0.06, 10);
+      const m = new THREE.MeshStandardMaterial({metalness:0.3, roughness:0.6});
+      const cone = new THREE.Mesh(g,m);
+      cone.position.set(0.12,0,0);
+      cone.rotation.z = Math.PI/2;
+      const shaftGeo = new THREE.CylinderGeometry(0.005,0.005,0.12);
+      const shaft = new THREE.Mesh(shaftGeo,m);
+      shaft.position.set(0.06,0,0);
+      shaft.rotation.z = Math.PI/2;
+      const group = new THREE.Group(); group.add(shaft); group.add(cone);
+      return group;
+    }
+
+    function resetSim(){
+      if(!anchorGroup) return;
+      // reset positions and velocities to UI values
+      const A = anchorGroup.getObjectByName('A');
+      const B = anchorGroup.getObjectByName('B');
+      if(!A || !B) return;
+      A.position.set(-0.25, 0.06, 0); B.position.set(0.25, 0.06, 0);
+      A.userData.vel = state.v1; A.userData.mass = state.m1;
+      B.userData.vel = state.v2; B.userData.mass = state.m2;
+      A.children.forEach(c=>c.visible=false); B.children.forEach(c=>c.visible=false);
+      state.running = false; document.getElementById('playBtn').textContent = 'Start';
+      document.getElementById('hint').textContent = 'Simulasi direset. Tekan Start.';
+    }
+
+    let lastTime = null;
+    function render(timestamp, frame){
+      if(lastTime===null) lastTime = timestamp;
+      const dt = Math.min(0.1, (timestamp - lastTime)/1000); lastTime = timestamp; // clamp dt
+
+      // AR placement via hit-test
+      if(frame && !placed){
+        try{
+          const session = renderer.xr.getSession();
+          if(session && !hitTestSource){
+            // create one-time hit test source for viewer
+            session.requestReferenceSpace('viewer').then((refSpace)=>{
+              session.requestHitTestSource({space: refSpace}).then((source)=>{ hitTestSource = source; xrRefSpace = renderer.xr.getReferenceSpace(); }).catch(()=>{});
+            }).catch(()=>{});
+          }
+          if(hitTestSource){
+            const hitTestResults = frame.getHitTestResults(hitTestSource) || [];
+            if(hitTestResults.length>0){
+              const hit = hitTestResults[0];
+              const pose = hit.getPose(xrRefSpace);
+              if(pose && pose.transform && pose.transform.position){
+                createAnchorGroup(new THREE.Vector3().fromArray(pose.transform.position));
+                placed = true;
+                document.getElementById('hint').textContent = 'AR ditempatkan. Tekan Start untuk menjalankan simulasi.';
+              }
+            }
+          }
+        }catch(err){
+          // don't spam if hit-test isn't supported
+        }
+      }
+
+      // update physics if running
+      if(placed && anchorGroup){
+        const A = anchorGroup.getObjectByName('A');
+        const B = anchorGroup.getObjectByName('B');
+        if(!A || !B) return;
+
+        // keep UI -> userdata synced for masses/velocities if not running
+        A.userData.mass = state.m1; B.userData.mass = state.m2;
+
+        if(state.running){
+          // integrate positions along x
+          A.position.x += A.userData.vel * dt;
+          B.position.x += B.userData.vel * dt;
+
+          // simple collision detection: when distance <= sum radii
+          const rsum = 0.06 + 0.06; // sphere radii
+          if(Math.abs(A.position.x - B.position.x) <= rsum*0.95){
+            // show arrows representing action-reaction briefly
+            A.children.forEach(c=>c.visible=true); B.children.forEach(c=>c.visible=true);
+
+            // compute new velocities using 1D collision formulas with restitution
+            const m1 = A.userData.mass, m2 = B.userData.mass;
+            const u1 = A.userData.vel, u2 = B.userData.vel;
+            const e = state.e;
+            // Using formula for 1D collision with restitution e
+            const v1 = ( (m1 - e*m2)*u1 + (1+e)*m2*u2 ) / (m1 + m2);
+            const v2 = ( (m2 - e*m1)*u2 + (1+e)*m1*u1 ) / (m1 + m2);
+
+            // store new velocities
+            A.userData.vel = v1;
+            B.userData.vel = v2;
+
+            // push them slightly apart to avoid stuck
+            const mid = (A.position.x + B.position.x)/2;
+            A.position.x = mid - rsum*0.55;
+            B.position.x = mid + rsum*0.55;
+
+            // hide arrows after short timeout
+            setTimeout(()=>{ if(A) A.children.forEach(c=>c.visible=false); if(B) B.children.forEach(c=>c.visible=false); }, 300);
+
+            // Also update UI velocity displays
+            document.getElementById('v1v').textContent = A.userData.vel.toFixed(2);
+            document.getElementById('v2v').textContent = B.userData.vel.toFixed(2);
+          }
+
+          // Update arrow scales/rotation to match velocity direction
+          updateArrows(A, B);
+        } else {
+          // when paused, keep positions from UI velocities for initial placement
+          A.userData.vel = state.v1; B.userData.vel = state.v2;
+        }
+      }
+
+      renderer.render(scene, camera);
+    }
+
+    function updateArrows(A, B){
+      const scaleFor = (v)=> Math.min(1.0, Math.abs(v));
+      const aArrow = A.children.find(c=>c.type==='Group');
+      const bArrow = B.children.find(c=>c.type==='Group');
+      if(aArrow){
+        aArrow.visible = Math.abs(A.userData.vel) > 0.02;
+        aArrow.scale.setScalar(0.9 + scaleFor(A.userData.vel));
+        aArrow.rotation.y = (A.userData.vel>=0)?0:Math.PI;
+      }
+      if(bArrow){
+        bArrow.visible = Math.abs(B.userData.vel) > 0.02;
+        bArrow.scale.setScalar(0.9 + scaleFor(B.userData.vel));
+        bArrow.rotation.y = (B.userData.vel>=0)?0:Math.PI;
+      }
+    }
+
+    function onWindowResize(){
+      camera.aspect = window.innerWidth/window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    }
+  </script>
+</body>
+</html>
